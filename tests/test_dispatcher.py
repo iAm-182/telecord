@@ -177,7 +177,7 @@ async def test_dispatcher_small_batch_link_split_and_meta(tmp_path: Path) -> Non
         assert res_link.files_linked == 1
         assert big_file.exists()  # Must stay on disk in link mode!
         embed = channel.sent[0]["embed"]
-        dl_field = next(f for f in embed.fields if f.name == "Direct Download")
+        dl_field = next(f for f in embed.fields if f.name == "Akses File")
         url_match = re.search(r"\((http://[^)]+)\)", dl_field.value)
         assert url_match is not None
         async with aiohttp.ClientSession() as sess:
@@ -185,6 +185,44 @@ async def test_dispatcher_small_batch_link_split_and_meta(tmp_path: Path) -> Non
                 assert resp.status == 200
                 downloaded = await resp.read()
                 assert hashlib.sha256(downloaded).hexdigest() == big_sha
+
+        # 2b. Oversized MP4 video in 'link' mode includes BOTH Play/Stream (/stream/) and Download (/dl/) URLs
+        channel.sent.clear()
+        big_vid = tmp_path / "clip_hd.mp4"
+        big_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"V" * 2_000_000)
+        vid_sha = sha256_file(big_vid)
+        vid_payload = SyncPayload(
+            tg_peer_id=-1008888,
+            tg_title="Test TG Channel",
+            tg_username="testchan",
+            message_ids=[21],
+            primary_message_id=21,
+            sender_name="Test TG Channel",
+            text="",
+            post_url="https://t.me/testchan/21",
+            timestamp=int(time.time()),
+            attachments=[
+                DownloadedAttachment(21, "clip_hd.mp4", big_vid, big_vid.stat().st_size, "video/mp4", vid_sha)
+            ],
+        )
+        res_vid_link = await dispatcher.dispatch_adhoc(5555, vid_payload, "link", True)
+        assert res_vid_link.ok is True
+        vid_field = next(f for f in channel.sent[0]["embed"].fields if f.name == "Akses File")
+        assert "/stream/" in vid_field.value and "/dl/" in vid_field.value
+
+        # 2c. Oversized MP4 video in 'compress' mode gracefully falls back to 'link' if compress returns None
+        channel.sent.clear()
+        orig_try = dispatcher._try_compress_video
+
+        async def _fake_none(src: Path, budget: int) -> None:
+            return None
+
+        dispatcher._try_compress_video = _fake_none  # type: ignore[method-assign]
+        try:
+            res_fb = await dispatcher.dispatch_adhoc(5555, vid_payload, "compress", True)
+            assert res_fb.ok is True and res_fb.files_linked == 1
+        finally:
+            dispatcher._try_compress_video = orig_try  # type: ignore[method-assign]
 
         # 3. Same oversized file in 'split' mode -> uploads chunks that reassemble identically
         channel.sent.clear()

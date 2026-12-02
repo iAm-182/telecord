@@ -54,13 +54,20 @@ async def test_signed_file_server_end_to_end(tmp_path: Path) -> None:
                 assert data["ok"] is True
                 assert data["downloads_tracked"] == 1
 
-            # 2. Valid signed download
+            # 2. Valid signed download (attachment) + stream (inline)
             valid_url = server.build_url(rec.token, rec.filename, rec.expires_at)
             async with session.get(valid_url) as resp:
                 assert resp.status == 200
                 assert resp.headers.get("X-TeleCord-SHA256") == digest
+                assert "attachment;" in (resp.headers.get("Content-Disposition") or "")
                 body = await resp.read()
                 assert body == content
+
+            stream_url = server.build_stream_url(rec.token, rec.filename, rec.expires_at)
+            async with session.get(stream_url) as resp:
+                assert resp.status == 200
+                assert "inline;" in (resp.headers.get("Content-Disposition") or "")
+                assert await resp.read() == content
 
             # 3. HTTP Range resume check
             async with session.get(valid_url, headers={"Range": "bytes=0-7"}) as resp:
@@ -84,7 +91,7 @@ async def test_signed_file_server_end_to_end(tmp_path: Path) -> None:
                 assert resp.status == 404
 
         updated = await db.get_download(rec.token)
-        assert updated is not None and updated.download_count == 2
+        assert updated is not None and updated.download_count == 3
     finally:
         await server.stop()
         await db.close()

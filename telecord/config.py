@@ -8,8 +8,10 @@ from typing import Literal
 
 from dotenv import load_dotenv
 
-LargeFileMode = Literal["link", "split", "meta"]
+LargeFileMode = Literal["link", "split", "meta", "compress"]
 TelegramMode = Literal["user", "bot"]
+
+VIDEO_EXTENSIONS = ".mp4,.mov,.mkv,.webm,.avi,.m4v"
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -158,7 +160,7 @@ class Settings:
 
         lfm_raw = os.getenv("DEFAULT_LARGE_FILE_MODE", "link").strip().lower()
         large_file_mode: LargeFileMode = (
-            lfm_raw if lfm_raw in {"link", "split", "meta"} else "link"  # type: ignore[assignment]
+            lfm_raw if lfm_raw in {"link", "split", "meta", "compress"} else "link"  # type: ignore[assignment]
         )
 
         secret = os.getenv("FILE_SERVER_SECRET", "").strip()

@@ -274,7 +274,11 @@ class Database:
     ) -> SyncRoute:
         now = int(time.time())
         exts = normalize_allowed_exts(allowed_exts)
-        mode = large_file_mode if large_file_mode in {"link", "split", "meta"} else "link"
+        mode = (
+            large_file_mode
+            if large_file_mode in {"link", "split", "meta", "compress"}
+            else "link"
+        )
 
         await self.conn.execute(
             """

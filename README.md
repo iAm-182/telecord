@@ -1,6 +1,8 @@
 # TeleCord Bridge
 
-Bot Discord multifungsi + engine sinkronisasi & downloader channel Telegram → Discord secara real-time maupun on-demand.
+Bot Discord multifungsi + engine sinkronisasi & downloader **video/file antar channel Telegram → Discord** secara real-time maupun bulk backfill (menyamakan isi video channel Telegram & Discord tanpa upload manual 1 per 1).
+
+> **Mau langsung dieksekusi pakai Agent Muse?** Buka **[TODO_MUSE.md](./TODO_MUSE.md)** — berisi copy-paste prompt siap pakai + checklist lengkap untuk langsung setup & sinkron video dari awal sampai jalan.
 
 ## Fitur Utama
 
@@ -23,12 +25,15 @@ Bot Discord multifungsi + engine sinkronisasi & downloader channel Telegram → 
    - **Multi-Route Mapping** (`/sync map`, `/sync routes`, `/sync toggle`, `/sync unmap`): 1:1, 1:N, atau N:1 antar channel Telegram ↔ Discord, aktif instan tanpa restart.
    - **Album / Media Group Batching**: foto/video album di Telegram dikumpulkan dan dikirim utuh ke Discord (maks 10 lampiran per pesan, otomatis dipecah batch agar tidak pernah kena limit payload Discord).
    - **Deduplikasi SQLite**: mencegah postingan ganda saat restart atau backfill.
-   - **Penanganan File Besar (> limit upload Discord 10/50/100 MB)**:
-     - `link`: simpan file ke `downloads/` + buat signed HMAC-SHA256 download URL lewat HTTP file server bawaan (support HTTP Range resume).
+   - **Preset Video-Only & Bulk Backfill Tanpa Upload 1 per 1**:
+     - `/sync map ... video_only:True` otomatis memfilter khusus video (`.mp4,.mov,.mkv,.webm,.avi,.m4v`).
+     - `/sync backfill <route_id> limit:0 video_only:True` atau CLI `python -m telecord.sync_all --video-only --limit 0` menyamakan seluruh koleksi video lama dari Telegram → Discord secara berurutan dengan deduplikasi SQLite.
+   - **Penanganan File/Video Besar (> limit upload Discord 10/50/100 MB)**:
+     - `compress`: auto-compress video via `ffmpeg` (H.264/AAC `+faststart`) agar langsung bisa diputar inline di Discord (fallback otomatis ke `link` jika `ffmpeg` tidak terpasang atau video terlalu panjang).
+     - `link`: simpan file ke `downloads/` + buat signed HMAC-SHA256 link **▶ Play/Stream** (`/stream/...`) & **⬇️ Download** (`/dl/...`) lewat HTTP file server bawaan (support HTTP Range resume).
      - `split`: auto-pecah file jadi `.part001`, `.part002`, ... + tampilkan perintah gabung & SHA-256.
      - `meta`: simpan lokal + kirim Embed metadata & path file.
-   - **Backfill & Direct Link Downloader**:
-     - `/sync backfill` — tarik N pesan/file terakhir dari channel Telegram yang sudah di-map.
+   - **Direct Link Downloader**:
      - `/sync download` — download file atau seluruh album langsung dari link `https://t.me/...` atau `https://t.me/c/...`.
 
 ## Setup Cepat

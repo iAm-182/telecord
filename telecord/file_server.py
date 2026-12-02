@@ -52,11 +52,18 @@ class SignedFileServer:
         safe_name = quote(filename, safe=".-_() ")
         return f"{self.public_url}/dl/{token}/{safe_name}?exp={expires_at}&sig={sig}"
 
+    def build_stream_url(self, token: str, filename: str, expires_at: int) -> str:
+        sig = self.sign(token, expires_at)
+        safe_name = quote(filename, safe=".-_() ")
+        return f"{self.public_url}/stream/{token}/{safe_name}?exp={expires_at}&sig={sig}"
+
     def create_app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/dl/{token}", self._handle_download)
         app.router.add_get("/dl/{token}/{filename:.*}", self._handle_download)
+        app.router.add_get("/stream/{token}", self._handle_stream)
+        app.router.add_get("/stream/{token}/{filename:.*}", self._handle_stream)
         return app
 
     async def start(self) -> None:
@@ -94,6 +101,14 @@ class SignedFileServer:
         )
 
     async def _handle_download(self, request: web.Request) -> web.StreamResponse:
+        return await self._serve_signed_file(request, disposition="attachment")
+
+    async def _handle_stream(self, request: web.Request) -> web.StreamResponse:
+        return await self._serve_signed_file(request, disposition="inline")
+
+    async def _serve_signed_file(
+        self, request: web.Request, *, disposition: str
+    ) -> web.StreamResponse:
         token = request.match_info.get("token", "").strip()
         sig = request.query.get("sig", "").strip()
         exp_raw = request.query.get("exp", "").strip()
@@ -125,7 +140,7 @@ class SignedFileServer:
 
         safe_disp = record.filename.replace('"', "'").replace("\r", "").replace("\n", "")
         headers = {
-            "Content-Disposition": f'attachment; filename="{safe_disp}"',
+            "Content-Disposition": f'{disposition}; filename="{safe_disp}"',
             "X-TeleCord-SHA256": record.sha256,
         }
         return web.FileResponse(path=file_path, headers=headers)

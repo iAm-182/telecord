@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import logging
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -208,7 +209,40 @@ class DiscordDispatcher:
             # Handle oversized files according to large_file_mode
             for att in large_files:
                 assert att.local_path is not None
-                if large_file_mode == "split":
+                if large_file_mode == "compress" and self._is_video_attachment(att):
+                    compressed = await self._try_compress_video(att.local_path, limit)
+                    if compressed is not None and compressed.stat().st_size <= limit:
+                        try:
+                            out_name = f"{Path(att.filename).stem}.mp4"
+                            emb = self._build_header_embed(
+                                payload=payload,
+                                description=(
+                                    f"🎬 Auto-compressed `{att.filename}` "
+                                    f"({format_bytes(att.size_bytes)} → {format_bytes(compressed.stat().st_size)})"
+                                ),
+                                skipped_files=[],
+                            )
+                            msg = await self._send_message(
+                                channel=channel,
+                                webhook=webhook,
+                                webhook_name=payload.tg_title,
+                                embed=emb,
+                                files=[discord.File(str(compressed), filename=out_name)],
+                            )
+                            if first_message_id == 0:
+                                first_message_id = int(getattr(msg, "id", 0))
+                            files_uploaded += 1
+                            if not keep_local:
+                                to_cleanup.append(att.local_path)
+                            continue
+                        finally:
+                            shutil.rmtree(compressed.parent, ignore_errors=True)
+                    # Fallback cleanly to 'link' if ffmpeg unavailable or video too long to fit under limit
+                    effective_mode = "link"
+                else:
+                    effective_mode = large_file_mode
+
+                if effective_mode == "split":
                     msg_id = await self._send_split_file(
                         channel=channel,
                         webhook=webhook,
@@ -221,7 +255,7 @@ class DiscordDispatcher:
                     files_split += 1
                     if not keep_local:
                         to_cleanup.append(att.local_path)
-                elif large_file_mode == "link" and self.file_server is not None:
+                elif effective_mode == "link" and self.file_server is not None:
                     rec = await self.db.register_download(
                         route_id=route_id,
                         tg_peer_id=payload.tg_peer_id,
@@ -235,10 +269,16 @@ class DiscordDispatcher:
                         ttl_hours=self.settings.file_server_link_ttl_hours,
                     )
                     url = self.file_server.build_url(rec.token, rec.filename, rec.expires_at)
+                    stream_url = (
+                        self.file_server.build_stream_url(rec.token, rec.filename, rec.expires_at)
+                        if self._is_video_attachment(att)
+                        else None
+                    )
                     emb = self._build_large_file_embed(
                         payload=payload,
                         att=att,
                         download_url=url,
+                        stream_url=stream_url,
                         expires_at=rec.expires_at,
                     )
                     msg = await self._send_message(
@@ -256,6 +296,7 @@ class DiscordDispatcher:
                         payload=payload,
                         att=att,
                         download_url=None,
+                        stream_url=None,
                         expires_at=0,
                     )
                     msg = await self._send_message(
@@ -329,15 +370,101 @@ class DiscordDispatcher:
         return embed
 
     @staticmethod
+    def _is_video_attachment(att: DownloadedAttachment) -> bool:
+        if (att.mime_type or "").lower().startswith("video/"):
+            return True
+        return Path(att.filename).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+
+    @staticmethod
+    def _compress_video_sync(source: Path, target_bytes: int) -> Path | None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            return None
+
+        probe = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(source),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        try:
+            duration = float((probe.stdout or "").strip())
+        except ValueError:
+            return None
+        if duration <= 0:
+            return None
+
+        # Target 92% of budget to leave MP4 container headroom
+        total_kbps = int(((target_bytes * 0.92) * 8) / duration / 1000)
+        audio_kbps = 96 if total_kbps >= 350 else 64
+        video_kbps = total_kbps - audio_kbps
+        # Don't produce unwatchable potato video (< 180 kbps); fallback to signed link instead
+        if video_kbps < 180:
+            return None
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="telecord_vid_"))
+        out_path = tmp_dir / f"{source.stem}.mp4"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(source),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-b:v",
+            f"{video_kbps}k",
+            "-maxrate",
+            f"{int(video_kbps * 1.15)}k",
+            "-bufsize",
+            f"{video_kbps * 2}k",
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            f"{audio_kbps}k",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=600, check=False)
+        if res.returncode != 0 or not out_path.is_file() or out_path.stat().st_size > target_bytes:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+        return out_path
+
+    async def _try_compress_video(self, source: Path, target_bytes: int) -> Path | None:
+        try:
+            return await asyncio.to_thread(self._compress_video_sync, source, target_bytes)
+        except Exception as exc:
+            log.warning("FFmpeg compress skipped for %s: %s", source.name, exc)
+            return None
+
+    @staticmethod
     def _build_large_file_embed(
         *,
         payload: SyncPayload,
         att: DownloadedAttachment,
         download_url: str | None,
-        expires_at: int,
+        stream_url: str | None = None,
+        expires_at: int = 0,
     ) -> discord.Embed:
+        icon = "🎬" if (att.mime_type or "").startswith("video/") else "📦"
         embed = discord.Embed(
-            title=f"📦 {att.filename}",
+            title=f"{icon} {att.filename}",
             color=discord.Color.gold(),
             timestamp=dt.datetime.fromtimestamp(payload.timestamp, tz=dt.timezone.utc),
         )
@@ -349,9 +476,13 @@ class DiscordDispatcher:
 
         if download_url:
             exp_text = f"<t:{expires_at}:R>" if expires_at > 0 else "Permanen"
+            links = []
+            if stream_url:
+                links.append(f"▶ [Play / Stream Video]({stream_url})")
+            links.append(f"⬇️ [Download `{att.filename}`]({download_url})")
             embed.add_field(
-                name="Direct Download",
-                value=f"[Download `{att.filename}`]({download_url})\nBerlaku: {exp_text}",
+                name="Akses File",
+                value="\n".join(links) + f"\nBerlaku: {exp_text}",
                 inline=False,
             )
         if att.local_path:

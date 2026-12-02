@@ -596,7 +596,13 @@ class TelegramBridge:
             finally:
                 self.active_downloads = max(0, self.active_downloads - 1)
 
-    async def backfill_route(self, route_id: int, limit: int = 10) -> dict[str, int]:
+    async def backfill_route(
+        self,
+        route_id: int,
+        limit: int = 10,
+        *,
+        video_only: bool = False,
+    ) -> dict[str, int]:
         if not self.is_ready or self.client is None:
             raise RuntimeError(f"Telegram belum siap (status: {self.status}).")
 
@@ -605,8 +611,10 @@ class TelegramBridge:
             raise ValueError(f"Route #{route_id} tidak ditemukan.")
 
         entity = await self.client.get_entity(route.tg_peer_id)
+        # limit <= 0 means pull ALL messages in the Telegram channel
+        tg_limit: int | None = None if limit <= 0 else min(limit, 5000)
         fetched: list[Message] = []
-        async for msg in self.client.iter_messages(entity, limit=max(1, min(limit, 100))):
+        async for msg in self.client.iter_messages(entity, limit=tg_limit):
             if isinstance(msg, Message):
                 fetched.append(msg)
 
@@ -627,7 +635,8 @@ class TelegramBridge:
             else:
                 bundles.append([msg])
 
-        stats = {"synced": 0, "skipped_dup": 0, "files": 0, "errors": 0}
+        effective_exts = ".mp4,.mov,.mkv,.webm,.avi,.m4v" if video_only else route.allowed_exts
+        stats = {"synced": 0, "skipped_dup": 0, "skipped_filtered": 0, "files": 0, "errors": 0}
         for bundle in bundles:
             unsynced = []
             for m in bundle:
@@ -643,12 +652,20 @@ class TelegramBridge:
                 chat=entity,
                 messages=unsynced,
                 download_media=route.download_media,
-                allowed_exts=route.allowed_exts,
+                allowed_exts=effective_exts,
                 max_download_mb=route.max_download_mb,
             )
+            if video_only:
+                valid_vids = [a for a in payload.attachments if a.local_path is not None]
+                if not valid_vids:
+                    stats["skipped_filtered"] += len(payload.message_ids)
+                    continue
+                payload.attachments = valid_vids
+
             if not route.sync_text:
                 payload.text = ""
             if not payload.text and not payload.attachments:
+                stats["skipped_filtered"] += len(payload.message_ids)
                 continue
 
             result = await self._on_route_payload(route, payload)
@@ -666,7 +683,7 @@ class TelegramBridge:
                 stats["files"] += result.files_uploaded + result.files_linked + result.files_split
             else:
                 stats["errors"] += 1
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.5)
 
         return stats
 

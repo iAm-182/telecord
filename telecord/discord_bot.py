@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .config import Settings
+from .config import VIDEO_EXTENSIONS, Settings
 from .db import Database
 from .dispatcher import DiscordDispatcher
 from .file_server import SignedFileServer
@@ -710,17 +710,19 @@ class SyncGroup(app_commands.Group):
     @app_commands.describe(
         tg_source="Channel Telegram (@username, link t.me/..., peer_id -100..., atau nama channel)",
         discord_channel="Channel Discord tujuan sinkronisasi",
+        video_only="Preset khusus sinkronisasi VIDEO saja (.mp4,.mov,.mkv,.webm,.avi,.m4v)",
         download_media="Download & kirim media/dokumen Telegram (default: True)",
         sync_text="Sinkronkan juga pesan teks/caption (default: True)",
-        large_file_mode="Penanganan file > limit Discord: link | split | meta",
-        allowed_exts="Filter ekstensi file, misal .pdf,.zip,.mp4 atau * untuk semua",
+        large_file_mode="Penanganan file/video > limit Discord: compress | link | split | meta",
+        allowed_exts="Filter ekstensi file, misal .mp4,.mov atau * untuk semua (diabaikan jika video_only=True)",
         max_download_mb="Batas ukuran file maksimum yang didownload dari Telegram (MB, 0=unlimited)",
         keep_local="Simpan salinan permanen di folder downloads/ lokal (default: True)",
         use_webhook="Gunakan Discord Webhook agar nama pengirim mengikuti nama channel Telegram",
     )
     @app_commands.choices(
         large_file_mode=[
-            app_commands.Choice(name="link (Signed HTTP download link)", value="link"),
+            app_commands.Choice(name="compress (Auto-compress video via FFmpeg agar play inline di Discord)", value="compress"),
+            app_commands.Choice(name="link (Signed HTTP Stream + Download link)", value="link"),
             app_commands.Choice(name="split (Auto-pecah .part001/.part002 ke Discord)", value="split"),
             app_commands.Choice(name="meta (Simpan lokal + kirim metadata embed)", value="meta"),
         ]
@@ -730,6 +732,7 @@ class SyncGroup(app_commands.Group):
         interaction: discord.Interaction,
         tg_source: str,
         discord_channel: discord.TextChannel,
+        video_only: bool = False,
         download_media: bool = True,
         sync_text: bool = True,
         large_file_mode: app_commands.Choice[str] | None = None,
@@ -749,6 +752,7 @@ class SyncGroup(app_commands.Group):
             else self.bot.settings.default_max_download_mb
         )
         keep = keep_local if keep_local is not None else self.bot.settings.default_keep_local
+        effective_exts = VIDEO_EXTENSIONS if video_only else normalize_allowed_exts(allowed_exts)
 
         route = await self.bot.db.upsert_route(
             tg_peer_id=info.peer_id,
@@ -758,9 +762,9 @@ class SyncGroup(app_commands.Group):
             discord_guild_id=discord_channel.guild.id,
             discord_channel_id=discord_channel.id,
             sync_text=sync_text,
-            download_media=download_media,
+            download_media=True if video_only else download_media,
             large_file_mode=mode,
-            allowed_exts=normalize_allowed_exts(allowed_exts),
+            allowed_exts=effective_exts,
             max_download_mb=max_mb,
             keep_local=keep,
             use_webhook=use_webhook,
@@ -839,24 +843,30 @@ class SyncGroup(app_commands.Group):
             await self.bot.tg_bridge.reload_routes()
         await interaction.response.send_message(f"🗑️ Route **#{route_id}** berhasil dihapus.", ephemeral=True)
 
-    @app_commands.command(name="backfill", description="Tarik & sinkronkan N pesan/file terakhir dari channel Telegram yang sudah di-map")
-    @app_commands.describe(route_id="ID route (lihat di /sync routes)", limit="Jumlah pesan terakhir (1-100, default 10)")
+    @app_commands.command(name="backfill", description="Tarik & sinkronkan pesan/video lama dari channel Telegram yang sudah di-map")
+    @app_commands.describe(
+        route_id="ID route (lihat di /sync routes)",
+        limit="Jumlah pesan terakhir (0 = SEMUA isi channel, atau 1-5000; default 25)",
+        video_only="Hanya sinkronkan pesan yang berisi video (.mp4/.mov/.mkv/.webm)",
+    )
     async def backfill(
         self,
         interaction: discord.Interaction,
         route_id: int,
-        limit: app_commands.Range[int, 1, 100] = 10,
+        limit: app_commands.Range[int, 0, 5000] = 25,
+        video_only: bool = False,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         tg = self._require_tg()
-        stats = await tg.backfill_route(route_id=route_id, limit=limit)
+        stats = await tg.backfill_route(route_id=route_id, limit=limit, video_only=video_only)
         embed = discord.Embed(
             title=f"⬇️ Backfill Selesai — Route #{route_id}",
             color=discord.Color.green() if stats["errors"] == 0 else discord.Color.orange(),
         )
         embed.add_field(name="Pesan Tersinkron", value=str(stats["synced"]), inline=True)
-        embed.add_field(name="File Terkirim", value=str(stats["files"]), inline=True)
+        embed.add_field(name="File/Video Terkirim", value=str(stats["files"]), inline=True)
         embed.add_field(name="Skip Duplikat", value=str(stats["skipped_dup"]), inline=True)
+        embed.add_field(name="Skip Filter", value=str(stats.get("skipped_filtered", 0)), inline=True)
         embed.add_field(name="Error", value=str(stats["errors"]), inline=True)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -864,12 +874,13 @@ class SyncGroup(app_commands.Group):
     @app_commands.describe(
         tg_link="Link pesan Telegram (https://t.me/channel/123 atau https://t.me/c/123456/789)",
         discord_channel="Channel Discord tujuan (default: channel ini)",
-        large_file_mode="Penanganan file > limit Discord: link | split | meta",
+        large_file_mode="Penanganan file/video > limit Discord: compress | link | split | meta",
         keep_local="Simpan salinan di folder downloads/ lokal",
     )
     @app_commands.choices(
         large_file_mode=[
-            app_commands.Choice(name="link (Signed HTTP download link)", value="link"),
+            app_commands.Choice(name="compress (Auto-compress video via FFmpeg)", value="compress"),
+            app_commands.Choice(name="link (Signed HTTP Stream + Download link)", value="link"),
             app_commands.Choice(name="split (Auto-pecah .part001/.part002)", value="split"),
             app_commands.Choice(name="meta (Simpan lokal + metadata)", value="meta"),
         ]
