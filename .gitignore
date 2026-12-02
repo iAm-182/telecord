@@ -1,0 +1,11 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+data/
+downloads/
+*.session
+*.session-journal
+.pytest_cache/
+*.log
